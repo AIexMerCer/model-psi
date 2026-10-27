@@ -5,7 +5,7 @@ PSI (Population Stability Index) Calculator (PySpark / Hive)
 Functions:
   1. Read detail & baseline from Hive via spark.sql()
   2. Baseline schema: [model_name, model_version, bins, bin_min, bin_max, rate]
-  3. Detail schema:   [oroj_no, pre_project_no, cust_id, cert_id, score, apply_date]
+  3. Detail schema:   [proj_no, pre_project_no, cust_id, cert_id, score, apply_date]
   4. Bin scores by [bin_min, bin_max) (left-closed, right-open)
   5. Compute overall PSI and per-quarter PSI
   6. Write results to Hive partitioned table (partition col = pt, table = TAB_NAME)
@@ -62,13 +62,13 @@ def init_spark():
 def read_detail(detail_sql):
     """
     Read detail via spark.sql().
-    Expected fields: oroj_no, pre_project_no, cust_id, cert_id, score, apply_date
+    Expected fields: proj_no, pre_project_no, cust_id, cert_id, score, apply_date
     Returns Spark DataFrame.
     """
     spark = SparkSession.getActiveSession()
     df = spark.sql(detail_sql)
     df = df.select(
-        F.col("oroj_no").cast(StringType()).alias("oroj_no"),
+        F.col("proj_no").cast(StringType()).alias("proj_no"),
         F.col("pre_project_no").cast(StringType()).alias("pre_project_no"),
         F.col("cust_id").cast(StringType()).alias("cust_id"),
         F.col("cert_id").cast(StringType()).alias("cert_id"),
@@ -460,7 +460,7 @@ if __name__ == "__main__":
     PT = "2026-10-22"
 
     DETAIL_SQL = (
-        "SELECT oroj_no, pre_project_no, cust_id, cert_id, score, apply_date "
+        "SELECT proj_no, pre_project_no, cust_id, cert_id, score, apply_date "
         "FROM your_db.your_detail_table"
     )
     BASELINE_SQL = (

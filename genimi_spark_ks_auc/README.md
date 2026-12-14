@@ -4,7 +4,9 @@
 
 本模块用于从 Hive 分区表 `msyz_ads.ads_xw_strategy_summary_a_d` 中读取指定分区 `pt={pt}` 的实控人模型评分明细 `[proj_no, pre_project_no, apply_date, y_controller_model, model_controller_score]`，按授信申请时间 `apply_date` 划分季度（`YYYY-QN`），计算每个季度的 **KS** 与 **AUC** 指标，并将结果写入 Hive 分区表 `msyz_ads.ads_xw_model_ks_auc`。
 
-同时提供本地 CSV 模拟模式（`--mode=local`）及全套单元测试，用于在无 Hive 集群的本地环境中完成完整验证。
+生产代码与本地测试完全解耦：
+- `spark_ks_auc_job.py` 仅保留纯生产 Hive 逻辑（读取 Hive 源表 -> 计算季度 KS/AUC -> 写入 Hive 分区表），不含任何本地文件模拟分支。
+- `test_ks_auc.py` 负责本地测试：将本地模拟 CSV 数据读入为 `Spark DataFrame`，调用生产计算函数 `compute_quarterly_ks_auc` 完成全量校验与边界测试。
 
 ---
 
@@ -27,15 +29,15 @@
 
 ```text
 genimi_spark_ks_auc/
-├── spark_ks_auc_job.py                          # PySpark 主计算任务（支持 hive 与 local 双模式）
+├── spark_ks_auc_job.py                          # 纯生产 PySpark Hive 任务（读 Hive -> 算 KS/AUC -> 写 Hive）
 ├── ddl_ads_xw_model_ks_auc.sql                  # 目标 Hive 分区表建表 DDL
 ├── generate_mock_data.py                        # 模拟源表数据生成脚本
-├── test_ks_auc.py                               # 自动化交叉验证与边界测试脚本
+├── test_ks_auc.py                               # 本地模拟读取 CSV -> 转 Spark DataFrame -> 自动化测试脚本
 ├── README.md                                    # 使用说明文档
 ├── data/
 │   └── mock_ads_xw_strategy_summary_a_d.csv     # 模拟源表数据（6,805 条，含多季度、多分区与脏数据）
 └── output/
-    └── ads_xw_model_ks_auc_pt_20261214.csv      # 本地模拟运行输出样例
+    └── ads_xw_model_ks_auc_pt_20261214.csv      # 测试验证输出的季度 KS/AUC 结果快照
 ```
 
 ---
@@ -97,7 +99,6 @@ spark-submit \
   --master yarn \
   --deploy-mode cluster \
   genimi_spark_ks_auc/spark_ks_auc_job.py \
-  --mode=hive \
   --pt=20261214 \
   --model_name=xw_controller_model \
   --model_version=v1.0 \
@@ -107,22 +108,13 @@ spark-submit \
 
 亦支持通过 `--params_b64` 传入 Base64 编码的 `key=value` 参数配置。
 
-### 6.2 本地模拟运行
+### 6.2 本地模拟与测试验证
 1. 生成模拟数据（可选，仓库已自带样例数据）：
 ```bash
 python genimi_spark_ks_auc/generate_mock_data.py
 ```
 
-2. 运行 PySpark 本地模拟任务：
-```bash
-python genimi_spark_ks_auc/spark_ks_auc_job.py \
-  --mode=local \
-  --pt=20261214 \
-  --input_path=genimi_spark_ks_auc/data/mock_ads_xw_strategy_summary_a_d.csv \
-  --output_path=genimi_spark_ks_auc/output/ads_xw_model_ks_auc_pt_20261214.csv
-```
-
-3. 运行自动化测试套件：
+2. 运行本地测试（自动读取 CSV 转为 Spark DataFrame、交叉验证 KS/AUC 并输出验证快照）：
 ```bash
 python genimi_spark_ks_auc/test_ks_auc.py
 ```

@@ -9,7 +9,7 @@ from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import StringType, DoubleType, LongType, DateType
 
-
+# 计算实控人模型的实时分 KS-AUC
 model_name_text = '普惠实控人征信模型'
 MODEL_VERSION = '1'
 BASE_SCORE = 600.0
@@ -49,6 +49,7 @@ logging.info(f"========== 昨天8位处理日期(pt)为：[{pt}] ==========")
 logging.info(f"========== 当前日期为：[{current_date}] ==========")
 logging.info(f"========== 加工的表名为：[{TAB_NAME}] ==========")
 
+# 说明：此处计算的 model_controller_score 是实控人模型的实时分；如需计算离线分，需使用表里的 _points 得分字段相加
 detail_sql = f"""
     select model_controller_score
            ,y_controller_model
@@ -103,6 +104,7 @@ def read_detail(detail_sql):
     df = df.select(
         F.col("model_controller_score").cast(DoubleType()).alias("model_controller_score"),
         F.col("y_controller_model").cast(DoubleType()).alias("y_controller_model"),
+        # 清洗并解析 apply_date：兼容 yyyy-MM-dd(含时间) 与 yyyyMMdd 两种格式，其余非法格式置空
         F.when(
             apply_str.rlike(r"^\d{4}-\d{2}-\d{2}"),
             F.to_date(F.substring(apply_str, 1, 10), "yyyy-MM-dd"),
@@ -155,6 +157,8 @@ def calculate_quarterly_ks_auc(df_detail, model_name, model_version, base_score=
 
     df_valid = df_detail.filter(
         F.col("apply_date").isNotNull()
+        # 同时使用 isNotNull() 与 ~F.isnan()：Spark 中 NaN 不等于 NULL，isNotNull() 无法过滤浮点 NaN，
+        # 需一并排除以避免 NaN 污染 avg() 均值计算并扭曲窗口排序结果
         & F.col("model_controller_score").isNotNull()
         & (~F.isnan(F.col("model_controller_score")))
         & F.col("y_controller_model").isin(0.0, 0.5, 1.0)

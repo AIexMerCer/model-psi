@@ -5,7 +5,7 @@ import base64
 from datetime import datetime, timedelta
 from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
-from pyspark.sql.types import DateType, DoubleType, LongType, StringType
+from pyspark.sql.types import DateType, DecimalType, DoubleType, LongType, StringType
 
 # ============================================================
 # 模型与任务参数配置（切换模型或周期只需修改此处变量）
@@ -20,8 +20,8 @@ QOQ_MODEL_NAME = f"{MODEL_NAME}(相对PSI)"        # 相对上周期 PSI 输出�
 # 源表与基准表配置
 SOURCE_TABLE = "msyz_ads.ads_xw_actual_controller_model_monitor"
 SCORE_EXPR = (
-    "case when cast(controller_model_score as double) < 0 then null "
-    "else cast(controller_model_score as double) end"
+    "case when cast(controller_model_score as decimal(32, 10)) < 0 then null "
+    "else cast(controller_model_score as decimal(32, 10)) end"
 )
 DATE_COL = "apply_date"
 EXTRA_WHERE = "controller_model_score is not null"
@@ -29,6 +29,9 @@ EXTRA_WHERE = "controller_model_score is not null"
 BASELINE_TABLE = "msyz_ads.ads_xw_actual_controller_model_baseline"
 BASELINE_WHERE = f"model_name = '{DEV_MODEL_NAME}' and model_version = {MODEL_VERSION}"
 
+DECIMAL_PRECISION = 32
+DECIMAL_SCALE = 10
+DECIMAL_TYPE = DecimalType(DECIMAL_PRECISION, DECIMAL_SCALE)
 EPS = 1e-6  # 平滑常数，避免分母为 0 或 ln(0)
 
 # 目标表 msyz_ads.ads_xw_model_psi 非分区字段清单（二级分区键为 pt, model_code）
@@ -52,9 +55,9 @@ CREATE_TABLE_DDL_TEMPLATE = """
         obs_granularity STRING  COMMENT '观察时间粒度(quarter/month)',
         obs_date        STRING  COMMENT '观察周期(YYYY-QN 或 YYYY-MM)',
         bins            STRING  COMMENT '分箱区间描述',
-        base_line       DOUBLE  COMMENT '基准占比(开发基准或上一周期实际占比)',
-        actual_line     DOUBLE  COMMENT '当前周期实际占比',
-        psi_bin         DOUBLE  COMMENT '分箱PSI贡献值',
+        base_line       DECIMAL(32,10) COMMENT '基准占比(开发基准或上一周期实际占比)',
+        actual_line     DECIMAL(32,10) COMMENT '当前周期实际占比',
+        psi_bin         DECIMAL(32,10) COMMENT '分箱PSI贡献值',
         etl_time        STRING  COMMENT '跑批时间(yyyy-MM-dd HH:mm:ss)',
         actual_cnt      BIGINT  COMMENT '当前周期该分箱实际样本数'
     )
@@ -214,28 +217,32 @@ def build_psi_sqls(pt):
 def read_detail(detail_sql):
     """
     读取明细评分数据：
-      - score 统一转为 DoubleType，兼容整数分、小数分与违约概率(0~1)模型；
-      - 同时过滤 NULL 与浮点 NaN，避免污染分箱与占比计算。
+      - 先用 DoubleType 排除 NULL 与浮点 NaN（Spark 的 isnan 不支持 DecimalType）；
+      - 再统一转为 DECIMAL(32,10)，兼容整数分、小数分与违约概率(0~1)模型并避免浮点舍入误差。
     """
     spark = SparkSession.getActiveSession()
+    score_double = F.col("score").cast(DoubleType())
     return (
         spark.sql(detail_sql)
-        .select(
-            F.col("score").cast(DoubleType()).alias("score"),
-            parse_multi_format_date("apply_date").alias("apply_date"),
-        )
+        .withColumn("_score_double", score_double)
+        .withColumn("apply_date", parse_multi_format_date("apply_date"))
         .filter(
             F.col("apply_date").isNotNull()
             # 同时使用 isNotNull() 与 ~F.isnan()：Spark 中 NaN 不等于 NULL，isNotNull() 无法过滤浮点 NaN
-            & F.col("score").isNotNull()
-            & (~F.isnan(F.col("score")))
+            & F.col("_score_double").isNotNull()
+            & (~F.isnan(F.col("_score_double")))
         )
+        .select(
+            F.col("score").cast(DECIMAL_TYPE).alias("score"),
+            F.col("apply_date"),
+        )
+        .filter(F.col("score").isNotNull())
     )
 
 
 def read_baseline(baseline_sql):
     """
-    读取分箱定义并将 bin_min / bin_max / rate 统一转为 DoubleType。
+    读取分箱定义并将 bin_min / bin_max / rate 统一转为 DECIMAL(32,10)。
     使用纯 Spark Window 生成确定性 bin_id，无需 collect() 到 Driver。
     """
     spark = SparkSession.getActiveSession()
@@ -246,9 +253,9 @@ def read_baseline(baseline_sql):
             F.col("model_name").cast(StringType()).alias("model_name"),
             F.col("model_version").cast(StringType()).alias("model_version"),
             F.col("bins").cast(StringType()).alias("bins"),
-            F.col("bin_min").cast(DoubleType()).alias("bin_min"),
-            F.col("bin_max").cast(DoubleType()).alias("bin_max"),
-            F.col("rate").cast(DoubleType()).alias("rate"),
+            F.col("bin_min").cast(DECIMAL_TYPE).alias("bin_min"),
+            F.col("bin_max").cast(DECIMAL_TYPE).alias("bin_max"),
+            F.col("rate").cast(DECIMAL_TYPE).alias("rate"),
         )
         .withColumn("bin_id", (F.row_number().over(w_bin) - F.lit(1)).cast("int"))
     )
@@ -312,7 +319,7 @@ def compute_overall_psi_from_binned(df_period_binned):
     if grand_total <= 0.0:
         return 0.0
 
-    q_clip = F.greatest(F.col("rate"), F.lit(EPS))
+    q_clip = F.greatest(F.col("rate").cast(DoubleType()), F.lit(EPS))
     p_clip = F.greatest(F.col("overall_actual_rate"), F.lit(EPS))
 
     res_row = (
@@ -343,8 +350,8 @@ def compute_dual_psi(
     if etl_time is None:
         etl_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    # 1. 开发基底 PSI
-    q_dev = F.greatest(F.col("rate"), F.lit(EPS))
+    # 1. 开发基底 PSI（中间对数与除法保持 DoubleType 避免 Decimal 截断/溢出，落表前统一按 10 位小数转 DECIMAL(32,10)）
+    q_dev = F.greatest(F.col("rate").cast(DoubleType()), F.lit(EPS))
     p_cur = F.greatest(F.col("actual_rate"), F.lit(EPS))
     df_dev_psi = df_period_binned.select(
         F.lit(str(dev_model_name)).cast(StringType()).alias("model_name"),
@@ -352,9 +359,9 @@ def compute_dual_psi(
         F.lit(granularity).cast(StringType()).alias("obs_granularity"),
         F.col("obs_date").cast(StringType()).alias("obs_date"),
         F.col("bins").cast(StringType()).alias("bins"),
-        F.round(F.col("rate"), 4).cast(DoubleType()).alias("base_line"),
-        F.round(F.col("actual_rate"), 4).cast(DoubleType()).alias("actual_line"),
-        F.round((p_cur - q_dev) * F.log(p_cur / q_dev), 6).cast(DoubleType()).alias("psi_bin"),
+        F.round(F.col("rate"), DECIMAL_SCALE).cast(DECIMAL_TYPE).alias("base_line"),
+        F.round(F.col("actual_rate"), DECIMAL_SCALE).cast(DECIMAL_TYPE).alias("actual_line"),
+        F.round((p_cur - q_dev) * F.log(p_cur / q_dev), DECIMAL_SCALE).cast(DECIMAL_TYPE).alias("psi_bin"),
         F.lit(etl_time).cast(StringType()).alias("etl_time"),
         F.col("actual_cnt").cast(LongType()).alias("actual_cnt"),
         F.col("_obs_sort_key"),
@@ -374,9 +381,9 @@ def compute_dual_psi(
         F.lit(granularity).cast(StringType()).alias("obs_granularity"),
         F.col("obs_date").cast(StringType()).alias("obs_date"),
         F.col("bins").cast(StringType()).alias("bins"),
-        F.round(F.col("_base_rate"), 4).cast(DoubleType()).alias("base_line"),
-        F.round(F.col("actual_rate"), 4).cast(DoubleType()).alias("actual_line"),
-        F.round((p_qoq - q_qoq) * F.log(p_qoq / q_qoq), 6).cast(DoubleType()).alias("psi_bin"),
+        F.round(F.col("_base_rate"), DECIMAL_SCALE).cast(DECIMAL_TYPE).alias("base_line"),
+        F.round(F.col("actual_rate"), DECIMAL_SCALE).cast(DECIMAL_TYPE).alias("actual_line"),
+        F.round((p_qoq - q_qoq) * F.log(p_qoq / q_qoq), DECIMAL_SCALE).cast(DECIMAL_TYPE).alias("psi_bin"),
         F.lit(etl_time).cast(StringType()).alias("etl_time"),
         F.col("actual_cnt").cast(LongType()).alias("actual_cnt"),
         F.col("_obs_sort_key"),
@@ -474,7 +481,7 @@ def main(tab_name, pt, granularity=OBS_GRANULARITY, model_version=MODEL_VERSION)
         ).cache()
         result_count = df_all_psi.count()
         df_all_psi.show(50, truncate=False)
-        log_step_end(step, f"overall PSI = {overall_psi:.6f}, output rows = {result_count}")
+        log_step_end(step, f"overall PSI = {overall_psi:.10f}, output rows = {result_count}")
 
         step = "Step 6: write both PSI results to Hive secondary partition"
         log_step(step)
